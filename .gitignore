@@ -1,0 +1,22 @@
+# OS
+.DS_Store
+Thumbs.db
+
+# Editors
+.vscode/
+.idea/
+*.swp
+*~
+
+# Node (only if tooling is added later)
+node_modules/
+npm-debug.log*
+yarn-error.log*
+
+# Test / tooling artifacts
+.playwright-mcp/
+page-*.png
+
+# Generated scratch
+scratch/
+tmp/

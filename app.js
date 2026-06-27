@@ -1,0 +1,415 @@
+/*
+ * Document Intelligence Model Mover — client-side script generator.
+ * No network calls. All values entered here are used only to assemble
+ * a script string in the DOM and are never transmitted anywhere.
+ */
+(function () {
+  "use strict";
+
+  var API_VERSION = "2024-11-30";
+
+  // Per-model-type API shape.
+  var TYPES = {
+    extraction: { path: "documentModels", idField: "modelId", noun: "custom extraction model" },
+    composed:   { path: "documentModels", idField: "modelId", noun: "composed model" },
+    classifier: { path: "documentClassifiers", idField: "classifierId", noun: "custom classifier" }
+  };
+
+  var LANG_META = {
+    powershell: { file: "move-model.ps1" },
+    bash:       { file: "move-model.sh" },
+    python:     { file: "move-model.py" }
+  };
+
+  var state = { lang: "powershell" };
+
+  function $(sel) { return document.querySelector(sel); }
+  function $all(sel) { return Array.prototype.slice.call(document.querySelectorAll(sel)); }
+
+  function stripSlash(s) { return (s || "").replace(/\/+$/, ""); }
+
+  // Read the form into a normalized config, substituting readable placeholders
+  // for blank fields so the generated script is always a valid template.
+  function readConfig() {
+    var f = $("#mover-form");
+    var modelType = f.elements["modelType"].value;
+    var authMethod = f.elements["authMethod"].value;
+    var t = TYPES[modelType];
+    return {
+      modelType: modelType,
+      authMethod: authMethod,
+      path: t.path,
+      idField: t.idField,
+      noun: t.noun,
+      srcEndpoint: stripSlash(f.elements["srcEndpoint"].value) || "https://SOURCE.cognitiveservices.azure.com",
+      tgtEndpoint: stripSlash(f.elements["tgtEndpoint"].value) || "https://TARGET.cognitiveservices.azure.com",
+      srcModelId: f.elements["srcModelId"].value || "SOURCE-MODEL-ID",
+      tgtModelId: f.elements["tgtModelId"].value || "TARGET-MODEL-ID",
+      srcKey: f.elements["srcKey"].value || "SOURCE-RESOURCE-KEY",
+      tgtKey: f.elements["tgtKey"].value || "TARGET-RESOURCE-KEY",
+      srcTenant: f.elements["srcTenant"].value.trim(),
+      tgtTenant: f.elements["tgtTenant"].value.trim()
+    };
+  }
+
+  function crossTenant(cfg) {
+    return cfg.srcTenant && cfg.tgtTenant && cfg.srcTenant.toLowerCase() !== cfg.tgtTenant.toLowerCase();
+  }
+
+  // ---- Shared comment blocks --------------------------------------------
+
+  function typeNote(cfg, comment) {
+    var lines = [];
+    if (cfg.modelType === "composed") {
+      lines.push(comment + " Composed models are copied as a documentModel; the copy includes its");
+      lines.push(comment + " component sub-models. Docs: https://learn.microsoft.com/en-us/azure/ai-services/document-intelligence/concept/composed-models?view=doc-intel-4.0.0");
+    } else if (cfg.modelType === "classifier") {
+      lines.push(comment + " CLASSIFIER copy is only supported in East US, West US 2, West Europe.");
+      lines.push(comment + " Docs: https://learn.microsoft.com/en-us/azure/ai-services/document-intelligence/train/custom-classifier?view=doc-intel-4.0.0");
+    }
+    return lines.length ? lines.join("\n") + "\n" : "";
+  }
+
+  // ---- PowerShell --------------------------------------------------------
+
+  function genPowerShell(cfg) {
+    var headerAuth;
+    if (cfg.authMethod === "entra") {
+      headerAuth = [
+        "# --- Authenticate with Microsoft Entra ID -------------------------------",
+        "# Requires the 'Cognitive Services User' role on BOTH resources and",
+        "# custom-subdomain endpoints. The token audience must be the data plane.",
+        "# Docs: https://learn.microsoft.com/en-us/azure/ai-services/authentication",
+        "# (Both resources are in the same tenant, so one token authorizes both.)",
+        "$Token = az account get-access-token --resource \"https://cognitiveservices.azure.com\" --query accessToken -o tsv",
+        "$SourceHeaders = @{ Authorization = \"Bearer $Token\"; \"Content-Type\" = \"application/json\" }",
+        "$TargetHeaders = $SourceHeaders"
+      ].join("\n");
+    } else {
+      headerAuth = [
+        "# --- Authenticate with resource API keys --------------------------------",
+        "# authorizeCopy uses the TARGET key; copyTo and polling use the SOURCE key.",
+        "# Docs: https://learn.microsoft.com/en-us/azure/ai-services/document-intelligence/how-to-guides/disaster-recovery?view=doc-intel-4.0.0",
+        "$SourceKey = \"" + cfg.srcKey + "\"",
+        "$TargetKey = \"" + cfg.tgtKey + "\"",
+        "$SourceHeaders = @{ \"Ocp-Apim-Subscription-Key\" = $SourceKey; \"Content-Type\" = \"application/json\" }",
+        "$TargetHeaders = @{ \"Ocp-Apim-Subscription-Key\" = $TargetKey; \"Content-Type\" = \"application/json\" }"
+      ].join("\n");
+    }
+
+    return [
+"# ============================================================================",
+"#  Move an Azure AI Document Intelligence " + cfg.noun,
+"#  via the data-plane Copy API (api-version " + API_VERSION + ", v4.0 GA).",
+"#  Generated by Document Intelligence Model Mover. Review before running.",
+"#  Full reference:",
+"#  https://learn.microsoft.com/en-us/azure/ai-services/document-intelligence/how-to-guides/disaster-recovery?view=doc-intel-4.0.0",
+"# ============================================================================",
+"$ErrorActionPreference = \"Stop\"",
+"",
+typeNote(cfg, "#") +
+"# --- Configuration ----------------------------------------------------------",
+"$ApiVersion     = \"" + API_VERSION + "\"",
+"$SourceEndpoint = \"" + cfg.srcEndpoint + "\"   # resource you are copying FROM",
+"$TargetEndpoint = \"" + cfg.tgtEndpoint + "\"   # resource you are copying TO",
+"$SourceId       = \"" + cfg.srcModelId + "\"   # existing id in the source",
+"$TargetId       = \"" + cfg.tgtModelId + "\"   # id to create in the target",
+"",
+headerAuth,
+"",
+"# --- 1. Authorize the copy on the TARGET resource ---------------------------",
+"# Why: the target mints a single-use token (valid 24h) and reserves the new id.",
+"$authBody = @{ " + cfg.idField + " = $TargetId; description = \"Copied via Document Intelligence Model Mover\" } | ConvertTo-Json",
+"$authParams = @{",
+"  Method  = \"Post\"",
+"  Uri     = \"$TargetEndpoint/documentintelligence/" + cfg.path + ":authorizeCopy?api-version=$ApiVersion\"",
+"  Headers = $TargetHeaders",
+"  Body    = $authBody",
+"}",
+"$auth = Invoke-RestMethod @authParams",
+"Write-Host \"Authorization acquired from target.\"",
+"",
+"# --- 2. Start the copy on the SOURCE resource -------------------------------",
+"# Why: the source pushes the model to the target using the authorization payload.",
+"# CMK note: if the SOURCE is unencrypted and the TARGET uses customer-managed",
+"# keys, add  'x-ms-forms-copy-degrade' = 'true'  to $SourceHeaders, or the copy",
+"# fails with DataProtectionTransformServiceError.",
+"$copyBody = $auth | ConvertTo-Json -Depth 10",
+"$copyParams = @{",
+"  Method  = \"Post\"",
+"  Uri     = \"$SourceEndpoint/documentintelligence/" + cfg.path + "/$($SourceId):copyTo?api-version=$ApiVersion\"",
+"  Headers = $SourceHeaders",
+"  Body    = $copyBody",
+"}",
+"$copyResp = Invoke-WebRequest @copyParams",
+"$opUrl = $copyResp.Headers[\"Operation-Location\"]",
+"if ($opUrl -is [array]) { $opUrl = $opUrl[0] }",
+"Write-Host \"Copy started. Operation: $opUrl\"",
+"",
+"# --- 3. Poll the operation on the SOURCE until it finishes ------------------",
+"do {",
+"  Start-Sleep -Seconds 3",
+"  $op = Invoke-RestMethod -Method Get -Headers $SourceHeaders -Uri $opUrl",
+"  Write-Host \"  status: $($op.status)\"",
+"} while ($op.status -eq \"running\" -or $op.status -eq \"notStarted\")",
+"",
+"if ($op.status -eq \"succeeded\") {",
+"  Write-Host \"Done. Copied to '$TargetId' in the target resource.\"",
+"} else {",
+"  throw \"Copy failed: $($op | ConvertTo-Json -Depth 10)\"",
+"}",
+""
+    ].join("\n");
+  }
+
+  // ---- Bash + curl -------------------------------------------------------
+
+  function genBash(cfg) {
+    var headerAuth;
+    if (cfg.authMethod === "entra") {
+      headerAuth = [
+        "# --- Authenticate with Microsoft Entra ID -------------------------------",
+        "# Requires 'Cognitive Services User' on BOTH resources + custom subdomains.",
+        "# Docs: https://learn.microsoft.com/en-us/azure/ai-services/authentication",
+        "TOKEN=\"$(az account get-access-token --resource https://cognitiveservices.azure.com --query accessToken -o tsv)\"",
+        "SOURCE_AUTH=\"Authorization: Bearer $TOKEN\"",
+        "TARGET_AUTH=\"Authorization: Bearer $TOKEN\""
+      ].join("\n");
+    } else {
+      headerAuth = [
+        "# --- Authenticate with resource API keys --------------------------------",
+        "# authorizeCopy uses the TARGET key; copyTo and polling use the SOURCE key.",
+        "SOURCE_KEY=\"" + cfg.srcKey + "\"",
+        "TARGET_KEY=\"" + cfg.tgtKey + "\"",
+        "SOURCE_AUTH=\"Ocp-Apim-Subscription-Key: $SOURCE_KEY\"",
+        "TARGET_AUTH=\"Ocp-Apim-Subscription-Key: $TARGET_KEY\""
+      ].join("\n");
+    }
+
+    return [
+"#!/usr/bin/env bash",
+"# ============================================================================",
+"#  Move an Azure AI Document Intelligence " + cfg.noun,
+"#  via the data-plane Copy API (api-version " + API_VERSION + ", v4.0 GA).",
+"#  Generated by Document Intelligence Model Mover. Review before running.",
+"#  Requires: bash, curl, jq, and the Azure CLI (for Entra auth).",
+"#  Docs: https://learn.microsoft.com/en-us/azure/ai-services/document-intelligence/how-to-guides/disaster-recovery?view=doc-intel-4.0.0",
+"# ============================================================================",
+"set -euo pipefail",
+"",
+typeNote(cfg, "#") +
+"# --- Configuration ----------------------------------------------------------",
+"API_VERSION=\"" + API_VERSION + "\"",
+"SOURCE_ENDPOINT=\"" + cfg.srcEndpoint + "\"   # copying FROM (no trailing slash)",
+"TARGET_ENDPOINT=\"" + cfg.tgtEndpoint + "\"   # copying TO",
+"SOURCE_ID=\"" + cfg.srcModelId + "\"",
+"TARGET_ID=\"" + cfg.tgtModelId + "\"",
+"",
+headerAuth,
+"",
+"# --- 1. Authorize the copy on the TARGET resource ---------------------------",
+"# Why: the target mints a single-use token (valid 24h) and reserves the new id.",
+"AUTH_JSON=\"$(curl -sS -X POST \\",
+"  \"$TARGET_ENDPOINT/documentintelligence/" + cfg.path + ":authorizeCopy?api-version=$API_VERSION\" \\",
+"  -H \"$TARGET_AUTH\" -H \"Content-Type: application/json\" \\",
+"  -d \"{\\\"" + cfg.idField + "\\\":\\\"$TARGET_ID\\\",\\\"description\\\":\\\"Copied via Document Intelligence Model Mover\\\"}\")\"",
+"echo \"Authorization response: $AUTH_JSON\"",
+"",
+"# --- 2. Start the copy on the SOURCE resource -------------------------------",
+"# Why: the source pushes the model using the authorization payload verbatim.",
+"# CMK note: unencrypted source -> CMK target also needs",
+"#   -H \"x-ms-forms-copy-degrade: true\"   on the call below.",
+"OP_URL=\"$(curl -sS -D - -o /dev/null -X POST \\",
+"  \"$SOURCE_ENDPOINT/documentintelligence/" + cfg.path + "/$SOURCE_ID:copyTo?api-version=$API_VERSION\" \\",
+"  -H \"$SOURCE_AUTH\" -H \"Content-Type: application/json\" \\",
+"  -d \"$AUTH_JSON\" | tr -d '\\r' | awk -F': ' 'tolower($1)==\"operation-location\"{print $2}')\"",
+"echo \"Copy started: $OP_URL\"",
+"",
+"# --- 3. Poll the operation on the SOURCE until it finishes ------------------",
+"while true; do",
+"  sleep 3",
+"  OP_JSON=\"$(curl -sS -H \"$SOURCE_AUTH\" \"$OP_URL\")\"",
+"  STATUS=\"$(printf '%s' \"$OP_JSON\" | jq -r '.status')\"",
+"  echo \"  status: $STATUS\"",
+"  case \"$STATUS\" in",
+"    succeeded) echo \"Done. Copied to '$TARGET_ID'.\"; break ;;",
+"    failed|canceled) echo \"Copy failed:\"; printf '%s\\n' \"$OP_JSON\"; exit 1 ;;",
+"  esac",
+"done",
+""
+    ].join("\n");
+  }
+
+  // ---- Python ------------------------------------------------------------
+
+  function genPython(cfg) {
+    var headerAuth;
+    if (cfg.authMethod === "entra") {
+      headerAuth = [
+        "# Authenticate with Microsoft Entra ID. Requires 'Cognitive Services User'",
+        "# on BOTH resources + custom subdomains. One token authorizes both since",
+        "# they share a tenant. Docs: https://learn.microsoft.com/en-us/azure/ai-services/authentication",
+        "_tok = subprocess.check_output(",
+        "    [\"az\", \"account\", \"get-access-token\", \"--resource\",",
+        "     \"https://cognitiveservices.azure.com\", \"--query\", \"accessToken\", \"-o\", \"tsv\"]",
+        ").decode().strip()",
+        "SOURCE_HEADERS = {\"Authorization\": f\"Bearer {_tok}\", \"Content-Type\": \"application/json\"}",
+        "TARGET_HEADERS = dict(SOURCE_HEADERS)"
+      ].join("\n");
+    } else {
+      headerAuth = [
+        "# Authenticate with resource API keys.",
+        "# authorizeCopy uses the TARGET key; copyTo and polling use the SOURCE key.",
+        "SOURCE_KEY = \"" + cfg.srcKey + "\"",
+        "TARGET_KEY = \"" + cfg.tgtKey + "\"",
+        "SOURCE_HEADERS = {\"Ocp-Apim-Subscription-Key\": SOURCE_KEY, \"Content-Type\": \"application/json\"}",
+        "TARGET_HEADERS = {\"Ocp-Apim-Subscription-Key\": TARGET_KEY, \"Content-Type\": \"application/json\"}"
+      ].join("\n");
+    }
+
+    return [
+"#!/usr/bin/env python3",
+"# ============================================================================",
+"#  Move an Azure AI Document Intelligence " + cfg.noun,
+"#  via the data-plane Copy API (api-version " + API_VERSION + ", v4.0 GA).",
+"#  Generated by Document Intelligence Model Mover. Review before running.",
+"#  Standard library only (urllib). Azure CLI required for Entra auth.",
+"#  Docs: https://learn.microsoft.com/en-us/azure/ai-services/document-intelligence/how-to-guides/disaster-recovery?view=doc-intel-4.0.0",
+"# ============================================================================",
+"import sys, time, json, subprocess, urllib.request, urllib.error",
+"",
+typeNote(cfg, "#") +
+"API_VERSION = \"" + API_VERSION + "\"",
+"SOURCE_ENDPOINT = \"" + cfg.srcEndpoint + "\".rstrip(\"/\")   # copying FROM",
+"TARGET_ENDPOINT = \"" + cfg.tgtEndpoint + "\".rstrip(\"/\")   # copying TO",
+"SOURCE_ID = \"" + cfg.srcModelId + "\"",
+"TARGET_ID = \"" + cfg.tgtModelId + "\"",
+"",
+headerAuth,
+"",
+"",
+"def call(method, url, headers, body=None):",
+"    data = json.dumps(body).encode() if body is not None else None",
+"    req = urllib.request.Request(url, data=data, headers=headers, method=method)",
+"    try:",
+"        resp = urllib.request.urlopen(req)",
+"        return resp.status, resp.headers, resp.read()",
+"    except urllib.error.HTTPError as e:",
+"        print(\"HTTP\", e.code, e.read().decode()); sys.exit(1)",
+"",
+"",
+"# 1. Authorize the copy on the TARGET resource.",
+"#    The target mints a single-use token (valid 24h) and reserves the new id.",
+"_, _, body = call(",
+"    \"POST\",",
+"    f\"{TARGET_ENDPOINT}/documentintelligence/" + cfg.path + ":authorizeCopy?api-version={API_VERSION}\",",
+"    TARGET_HEADERS,",
+"    {\"" + cfg.idField + "\": TARGET_ID, \"description\": \"Copied via Document Intelligence Model Mover\"},",
+")",
+"auth = json.loads(body)",
+"print(\"Authorization acquired from target.\")",
+"",
+"# 2. Start the copy on the SOURCE resource using the authorization payload.",
+"#    CMK note: unencrypted source -> CMK target also needs",
+"#    SOURCE_HEADERS[\"x-ms-forms-copy-degrade\"] = \"true\".",
+"_, headers, _ = call(",
+"    \"POST\",",
+"    f\"{SOURCE_ENDPOINT}/documentintelligence/" + cfg.path + "/{SOURCE_ID}:copyTo?api-version={API_VERSION}\",",
+"    SOURCE_HEADERS,",
+"    auth,",
+")",
+"op_url = headers.get(\"Operation-Location\")",
+"print(\"Copy started:\", op_url)",
+"",
+"# 3. Poll the operation on the SOURCE until it finishes.",
+"while True:",
+"    time.sleep(3)",
+"    _, _, body = call(\"GET\", op_url, SOURCE_HEADERS)",
+"    op = json.loads(body)",
+"    print(\"  status:\", op.get(\"status\"))",
+"    if op.get(\"status\") == \"succeeded\":",
+"        print(\"Done. Copied to\", TARGET_ID); break",
+"    if op.get(\"status\") in (\"failed\", \"canceled\"):",
+"        print(\"Copy failed:\", json.dumps(op, indent=2)); sys.exit(1)",
+""
+    ].join("\n");
+  }
+
+  function generate(cfg) {
+    if (cfg.lang === "bash") return genBash(cfg);
+    if (cfg.lang === "python") return genPython(cfg);
+    return genPowerShell(cfg);
+  }
+
+  // ---- UI wiring ---------------------------------------------------------
+
+  function refresh() {
+    var cfg = readConfig();
+    cfg.lang = state.lang;
+
+    // Auth-dependent fields and callout.
+    var isKeys = cfg.authMethod === "keys";
+    $all("[data-auth='keys']").forEach(function (el) { el.style.display = isKeys ? "" : "none"; });
+    $("#entra-requirements").style.display = isKeys ? "none" : "";
+
+    // Classifier region warning.
+    $("#classifier-region-warning").hidden = cfg.modelType !== "classifier";
+
+    // Cross-tenant gate.
+    var blocked = crossTenant(cfg);
+    $("#cross-tenant-gate").hidden = !blocked;
+    $("#generate-section").hidden = blocked;
+    if (blocked) return;
+
+    // Output.
+    $("#output-filename").textContent = LANG_META[state.lang].file;
+    $("#script-output").textContent = generate(cfg);
+  }
+
+  function init() {
+    $("#mover-form").addEventListener("input", refresh);
+    $("#mover-form").addEventListener("change", refresh);
+
+    $all("#lang-tabs .tab").forEach(function (tab) {
+      tab.addEventListener("click", function () {
+        $all("#lang-tabs .tab").forEach(function (t) { t.classList.remove("active"); });
+        tab.classList.add("active");
+        state.lang = tab.getAttribute("data-lang");
+        refresh();
+      });
+    });
+
+    $("#copy-btn").addEventListener("click", function () {
+      var text = $("#script-output").textContent;
+      navigator.clipboard.writeText(text).then(function () {
+        var b = $("#copy-btn"); var old = b.textContent;
+        b.textContent = "Copied!"; setTimeout(function () { b.textContent = old; }, 1400);
+      });
+    });
+
+    $("#download-btn").addEventListener("click", function () {
+      var text = $("#script-output").textContent;
+      var blob = new Blob([text], { type: "text/plain" });
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement("a");
+      a.href = url; a.download = LANG_META[state.lang].file;
+      document.body.appendChild(a); a.click();
+      document.body.removeChild(a); URL.revokeObjectURL(url);
+    });
+
+    refresh();
+  }
+
+  if (typeof document !== "undefined") {
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", init);
+    } else {
+      init();
+    }
+  }
+
+  // Expose generators for offline testing (Node), no-op in the browser.
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = { genPowerShell: genPowerShell, genBash: genBash, genPython: genPython, TYPES: TYPES };
+  }
+})();

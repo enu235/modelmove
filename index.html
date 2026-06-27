@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Document Intelligence Model Mover</title>
+  <meta name="description" content="Generate a script to copy Azure AI Document Intelligence custom models, classifiers, and composed models between resources. Runs entirely in your browser — your keys never leave your machine." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%234a9eff'/%3E%3Ctext x='8' y='12' font-size='11' text-anchor='middle' fill='%23041019' font-family='sans-serif' font-weight='bold'%3EM%3C/text%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="wrap">
+      <h1>Document Intelligence&nbsp;Model&nbsp;Mover</h1>
+      <p class="tagline">
+        Generate a ready-to-run script that copies an Azure AI Document Intelligence
+        <strong>custom model</strong>, <strong>classifier</strong>, or <strong>composed model</strong>
+        from one resource to another.
+      </p>
+      <p class="privacy-banner">
+        🔒 Everything runs in your browser. This page has no server and makes no network calls.
+        Anything you type — keys, endpoints, IDs — is used only to assemble a script text on this page
+        and is <strong>never transmitted anywhere</strong>. Inspect the page source to verify.
+      </p>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <!-- How it works -->
+    <section class="card explainer">
+      <h2>How a model move actually works</h2>
+      <p>
+        There is no "export/download" for Document Intelligence custom models. The only supported
+        movement mechanism is the data-plane <strong>Copy API</strong>, which is three REST calls:
+      </p>
+      <ol class="steps">
+        <li><strong>Authorize</strong> on the <em>target</em> resource → returns a single-use copy token (valid 24&nbsp;h).</li>
+        <li><strong>Copy</strong> on the <em>source</em> resource, passing that token → returns an operation URL.</li>
+        <li><strong>Poll</strong> the operation on the source until it succeeds.</li>
+      </ol>
+      <p class="note">
+        Because this is a data-plane operation, an ARM/Bicep "Deploy to Azure" template
+        <strong>cannot</strong> perform it — ARM deploys resources, it does not call data-plane APIs.
+        That is why this tool generates a script you run yourself instead.
+        <a href="https://learn.microsoft.com/en-us/azure/ai-services/document-intelligence/how-to-guides/disaster-recovery?view=doc-intel-4.0.0" target="_blank" rel="noopener">Copy API reference ↗</a>
+      </p>
+    </section>
+
+    <form id="mover-form" autocomplete="off">
+      <!-- 1. Model type -->
+      <section class="card">
+        <h2><span class="step-num">1</span> What are you moving?</h2>
+        <div class="radio-row" role="radiogroup" aria-label="Model type">
+          <label class="radio-card">
+            <input type="radio" name="modelType" value="extraction" checked />
+            <span class="rc-title">Custom extraction model</span>
+            <span class="rc-sub">A trained <code>documentModel</code>. The most common case.</span>
+          </label>
+          <label class="radio-card">
+            <input type="radio" name="modelType" value="composed" />
+            <span class="rc-title">Composed model</span>
+            <span class="rc-sub">A model composed from several extraction sub-models. Copied like an extraction model.</span>
+          </label>
+          <label class="radio-card">
+            <input type="radio" name="modelType" value="classifier" />
+            <span class="rc-title">Custom classifier</span>
+            <span class="rc-sub">A <code>documentClassifier</code>. Uses a separate copy endpoint and has region limits.</span>
+          </label>
+        </div>
+        <p class="inline-warning" id="classifier-region-warning" hidden>
+          ⚠️ Classifier copy is only supported in <strong>East US, West US 2, and West Europe</strong>.
+          Make sure both resources are in one of those regions.
+          <a href="https://learn.microsoft.com/en-us/azure/ai-services/document-intelligence/train/custom-classifier?view=doc-intel-4.0.0" target="_blank" rel="noopener">Classifier docs ↗</a>
+        </p>
+      </section>
+
+      <!-- 2. Auth method -->
+      <section class="card">
+        <h2><span class="step-num">2</span> How will the script authenticate?</h2>
+        <div class="radio-row" role="radiogroup" aria-label="Authentication method">
+          <label class="radio-card">
+            <input type="radio" name="authMethod" value="entra" checked />
+            <span class="rc-title">Microsoft Entra ID <span class="badge">Recommended</span></span>
+            <span class="rc-sub">Short-lived <code>az</code> bearer token. No long-lived secrets in the script.</span>
+          </label>
+          <label class="radio-card">
+            <input type="radio" name="authMethod" value="keys" />
+            <span class="rc-title">Resource API keys</span>
+            <span class="rc-sub">Simplest. The script uses each resource's key. Tenant-agnostic.</span>
+          </label>
+        </div>
+
+        <div id="entra-requirements" class="callout">
+          <h3>Entra ID prerequisites</h3>
+          <ul>
+            <li>
+              <strong>Role:</strong> the identity running the script needs
+              <strong>Cognitive Services User</strong> on <em>each</em> resource (source and target).
+              <span class="why">Why: the Copy API is a data-plane operation; this role grants data-plane access.</span>
+              <a href="https://learn.microsoft.com/en-us/azure/ai-services/authentication" target="_blank" rel="noopener">Authentication ↗</a>
+            </li>
+            <li>
+              <strong>Custom subdomain:</strong> both resources must use a custom-subdomain endpoint
+              (<code>https://&lt;name&gt;.cognitiveservices.azure.com/</code>), not a regional endpoint.
+              <span class="why">Why: Entra token auth is rejected on regional endpoints.</span>
+              <a href="https://learn.microsoft.com/en-us/azure/ai-services/authentication" target="_blank" rel="noopener">Custom subdomains ↗</a>
+            </li>
+            <li>
+              <strong>Token scope:</strong> the script requests a token for
+              <code>https://cognitiveservices.azure.com</code>.
+              <span class="why">Why: that is the audience the Document Intelligence data plane validates.</span>
+            </li>
+          </ul>
+        </div>
+      </section>
+
+      <!-- 3. Source -->
+      <section class="card">
+        <h2><span class="step-num">3</span> Source resource <span class="subtle">(the model you have today)</span></h2>
+        <div class="grid">
+          <label class="field">
+            <span>Source endpoint</span>
+            <input type="text" name="srcEndpoint" placeholder="https://my-source.cognitiveservices.azure.com/" />
+            <small>From the resource's <em>Keys and Endpoint</em> page.</small>
+          </label>
+          <label class="field src-key" data-auth="keys">
+            <span>Source API key</span>
+            <input type="password" name="srcKey" placeholder="(used only inside the generated script)" />
+            <small>Stays in your browser. Never sent anywhere.</small>
+          </label>
+          <label class="field">
+            <span>Source model / classifier ID</span>
+            <input type="text" name="srcModelId" placeholder="my-invoice-model-v2" />
+            <small>The ID to copy <em>from</em>.</small>
+          </label>
+          <label class="field">
+            <span>Source tenant ID <span class="subtle">(optional)</span></span>
+            <input type="text" name="srcTenant" placeholder="00000000-0000-0000-0000-000000000000" />
+            <small>Used to detect cross-tenant moves.</small>
+          </label>
+        </div>
+      </section>
+
+      <!-- 4. Target -->
+      <section class="card">
+        <h2><span class="step-num">4</span> Target resource <span class="subtle">(where it should land)</span></h2>
+        <div class="grid">
+          <label class="field">
+            <span>Target endpoint</span>
+            <input type="text" name="tgtEndpoint" placeholder="https://my-target.cognitiveservices.azure.com/" />
+          </label>
+          <label class="field tgt-key" data-auth="keys">
+            <span>Target API key</span>
+            <input type="password" name="tgtKey" placeholder="(used only inside the generated script)" />
+          </label>
+          <label class="field">
+            <span>New model / classifier ID in target</span>
+            <input type="text" name="tgtModelId" placeholder="my-invoice-model-v2" />
+            <small>The ID the copy will be created as.</small>
+          </label>
+          <label class="field">
+            <span>Target tenant ID <span class="subtle">(optional)</span></span>
+            <input type="text" name="tgtTenant" placeholder="00000000-0000-0000-0000-000000000000" />
+          </label>
+        </div>
+      </section>
+
+      <!-- Cross-tenant gate -->
+      <section class="card gate" id="cross-tenant-gate" hidden>
+        <h2>⛔ Cross-tenant move detected</h2>
+        <p>
+          The source and target tenant IDs differ. Microsoft does <strong>not</strong> support copying a
+          Document Intelligence custom model across tenants — the
+          <a href="https://learn.microsoft.com/en-us/azure/ai-services/document-intelligence/how-to-guides/disaster-recovery?view=doc-intel-4.0.0" target="_blank" rel="noopener">Copy API guidance</a>
+          only covers different regions or subscriptions, and Microsoft has
+          <a href="https://learn.microsoft.com/en-us/answers/questions/2242800/can-i-move-a-document-intelligence-custom-extracti" target="_blank" rel="noopener">confirmed cross-tenant is not directly supported</a>.
+        </p>
+        <p>
+          There is also no way to export a trained model's contents. The supported path is to
+          <strong>retrain in the target tenant</strong>:
+        </p>
+        <ol class="steps">
+          <li>Locate the original <strong>labeled training dataset</strong> in the source resource's blob storage
+            (the <code>.jpg/.pdf</code> files plus the <code>*.labels.json</code>, <code>*.ocr.json</code>, and <code>fields.json</code>).</li>
+          <li>Copy that dataset to a storage account in the <strong>target tenant</strong>
+            (e.g. <code>azcopy</code> with SAS tokens scoped to each side).</li>
+          <li>Retrain the model against the target resource, pointing at the copied dataset.
+            <a href="https://learn.microsoft.com/en-us/azure/ai-services/document-intelligence/how-to-guides/build-a-custom-model?view=doc-intel-4.0.0" target="_blank" rel="noopener">Build a custom model ↗</a></li>
+          <li>Validate output parity, then repoint your application at the new model ID.</li>
+        </ol>
+        <p class="note">
+          If your source and target are actually in the <em>same</em> tenant, correct the tenant IDs above
+          and the script generator will return.
+        </p>
+      </section>
+
+      <!-- 5. Generate -->
+      <section class="card" id="generate-section">
+        <h2><span class="step-num">5</span> Your move script</h2>
+        <div class="tabs" role="tablist" id="lang-tabs">
+          <button type="button" class="tab active" data-lang="powershell" role="tab">PowerShell</button>
+          <button type="button" class="tab" data-lang="bash" role="tab">Bash + curl</button>
+          <button type="button" class="tab" data-lang="python" role="tab">Python</button>
+        </div>
+        <div class="output-toolbar">
+          <span class="filename" id="output-filename">move-model.ps1</span>
+          <div class="spacer"></div>
+          <button type="button" class="btn" id="copy-btn">Copy</button>
+          <button type="button" class="btn" id="download-btn">Download</button>
+        </div>
+        <pre class="output"><code id="script-output">Fill in the fields above to generate your script.</code></pre>
+        <p class="note">
+          Run this from a machine with the <a href="https://learn.microsoft.com/en-us/cli/azure/install-azure-cli" target="_blank" rel="noopener">Azure CLI</a> installed
+          (or in <a href="https://learn.microsoft.com/en-us/azure/cloud-shell/overview" target="_blank" rel="noopener">Azure Cloud Shell</a>).
+          Read it before running — every step is commented with what it does and a link to the docs.
+        </p>
+      </section>
+    </form>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap">
+      <p>
+        Unofficial helper. Verify generated commands against the
+        <a href="https://learn.microsoft.com/en-us/azure/ai-services/document-intelligence/how-to-guides/disaster-recovery?view=doc-intel-4.0.0" target="_blank" rel="noopener">official Microsoft documentation</a>
+        before running. API version <code>2024-11-30</code> (Document Intelligence v4.0 GA).
+      </p>
+    </div>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>
